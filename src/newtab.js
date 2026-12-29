@@ -15,7 +15,7 @@
 
 import { ErrorKind } from "./lib/api.js";
 import { SyncKey, LocalKey, CellState, MATCHES_PER_PLAYER, MAX_PLAYERS, rowCells } from "./lib/store.js";
-import { QUEUE_KEY, Condition, emptyQueue, conditionOf } from "./lib/queue.js";
+import { QUEUE_KEY, Condition, emptyQueue, conditionOf, limitedUntil } from "./lib/queue.js";
 import { renderCode, crosshairKey } from "./crosshair.js";
 
 const COPIED_MS = 900;
@@ -61,10 +61,14 @@ function ago(ms) {
 }
 
 const pad = (n) => String(n).padStart(2, "0");
+const clock = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 function stamp(epochMs) {
   const d = new Date(epochMs);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock(d)}`;
 }
+/** The time a wait ends, rounded up to the minute so it is never early. A clock time and not
+ * "in 57m", so it can't go stale and screen readers don't get a new status every minute. */
+const waitEnd = (epochMs) => clock(new Date(Math.ceil(epochMs / 60_000) * 60_000));
 
 const fixed2 = (v) => (v == null ? "?" : v.toFixed(2));
 const whole = (v) => (v == null ? "?" : String(Math.round(v)));
@@ -98,7 +102,8 @@ function renderStatus() {
   const { queue } = state;
   const condition = conditionOf(queue);
   const parts = [];
-  if (condition) parts.push(CONDITION_TEXT[condition] ?? condition);
+  const until = condition === Condition.RATE_LIMITED ? limitedUntil(queue, Date.now()) : null;
+  if (condition) parts.push((CONDITION_TEXT[condition] ?? condition) + (until ? ` until ${waitEnd(until)}` : ""));
   else if (queue.lastSuccessAt) parts.push(`synced ${ago(Date.now() - queue.lastSuccessAt)}`);
   else parts.push(state.players.length ? "syncing" : "ready");
   if (queue.jobs.length) parts.push(`queue ${queue.jobs.length}`);
@@ -377,7 +382,8 @@ boardEl.addEventListener("click", (e) => {
 const ADD_ERRORS = {
   [ErrorKind.NOT_FOUND]: (nick) => `no faceit player "${nick}"`,
   [ErrorKind.CHALLENGE]: () => "faceit.com is challenging requests, try again in a minute",
-  [ErrorKind.RATE_LIMITED]: () => "rate limited by faceit.com, try again shortly",
+  [ErrorKind.RATE_LIMITED]: (_, { retryAfterMs }) =>
+    `rate limited by faceit.com, try again ${retryAfterMs ? `at ${waitEnd(Date.now() + retryAfterMs)}` : "shortly"}`,
   [ErrorKind.NETWORK]: () => "offline",
   board_full: () => `the board is full (${MAX_PLAYERS} players)`,
 };
@@ -406,7 +412,7 @@ addForm.addEventListener("submit", async (e) => {
   addInput.focus();
 
   if (!res?.ok) {
-    say((ADD_ERRORS[res?.error] ?? (() => "lookup failed, try again"))(nickname), { error: true });
+    say((ADD_ERRORS[res?.error] ?? (() => "lookup failed, try again"))(nickname, res ?? {}), { error: true });
     addInput.select(); // keep it for fixing a typo, but typing anew replaces it
     return;
   }

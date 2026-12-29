@@ -50,7 +50,7 @@ const secondsToMs = (s) => (s == null ? null : Math.round(s * 1000));
 
 /* FACEIT sends IETF draft headers: `ratelimit-limit: 5, 5;w=30`, `ratelimit-remaining: 4`,
  * `ratelimit-reset: 3` (seconds). The bucket differs per request (5/30 s and 10/20 s are
- * both common on the scoreboard), so the queue paces from these rather than a constant.
+ * both common on the scoreboard), so the queue paces from these, with a floor (see queue.js).
  * The leading "N, " is optional in the draft, so `10;w=20` alone must parse too. */
 export function parseRateLimit(headers, now = Date.now()) {
   const limitHeader = headers.get("ratelimit-limit") ?? "";
