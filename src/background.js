@@ -32,7 +32,8 @@ const worker = createWorker({
 });
 
 /* Messages from the new tab page. Each returns `{ ok: true, ... }` or
- * `{ ok: false, error: kind }`; an ApiError never crosses the boundary as an exception. */
+ * `{ ok: false, error: kind, retryAfterMs }`; an ApiError never crosses the boundary as an
+ * exception. */
 const handlers = {
   /** Sent on every new tab; only stale players are queued, so it is cheap to repeat. */
   refresh: async () => ({ ok: true, queued: await worker.refresh() }),
@@ -61,7 +62,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (!handler) return false;
   handler(msg)
     .then(reply)
-    .catch((err) => reply({ ok: false, error: err?.kind ?? ErrorKind.HTTP }));
+    .catch((err) => reply({ ok: false, error: err?.kind ?? ErrorKind.HTTP, retryAfterMs: err?.retryAfterMs ?? null }));
   return true; // reply is async
 });
 

@@ -48,14 +48,26 @@ attaches `faceit-crosshair-board-vX.Y.Z.zip` (`src/` plus `LICENSE`, `THIRD-PART
 
 ## Things that look wrong but aren't
 
-- **`credentials: "include"`** on every request. It carries faceit.com's Cloudflare
-  cookie and, for a logged-in user, the session that unlocks `err_f0` matches. `omit`
-  was tested and is no better against Cloudflare.
+- **`credentials: "include"`** on every worker request. It carries faceit.com's Cloudflare
+  cookie and, for a logged-in user, the session that unlocks `err_f0` matches. `omit` is
+  no better against Cloudflare: on the scoreboard, Crosshair Peek got challenges with it for
+  matches that then loaded with cookies (December 2026, a small sample). Only the profile
+  button's nickname lookup uses `omit`; that endpoint has not been seen challenged, and a
+  failed lookup just falls back to matching by nickname.
 - **`cache: "no-store"`**. A cached 200 carries no rate-limit headers, which would blind
   the pacing.
 - **A Cloudflare challenge is retried, not fatal.** They come in short bursts, mostly on a
   cold browser profile, and the next request usually passes. Only three in a row turn
-  the status into "blocked", and even then the queue keeps retrying slowly.
+  the status into "blocked", and even then the queue keeps retrying slowly. Cloudflare's
+  block page (403 HTML titled "Attention Required!", no `cf-mitigated`) is handled the same
+  way but doesn't pass as quickly: in a clean, logged-out profile the history endpoint kept
+  answering with it, to a faceit.com page as well as to the extension.
+- **A long `retry-after` is waited out in full** (up to a day). Cloudflare has been seen
+  sending `retry-after: 3436` on the scoreboard, without any `ratelimit-*` headers. The
+  15-minute cap in `queue.js` is only for our own backoff.
+- **The scoreboard is never asked more than once per 6 s**, even when its headers allow 10
+  requests per 20 s. That hour-long 429 came after about 20 requests in a minute, so a
+  cold board filling more slowly is the better deal.
 - **`pick()` in `api.js` reads two key casings** (`playerId`/`player_id`). The scoreboard
   endpoint genuinely returns both.
 - **`parseShareCode()` compares by identity** with the renderer's `defaultSettings`. The

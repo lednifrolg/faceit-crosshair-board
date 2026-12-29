@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createWorker, HISTORY_STALE_MS, HISTORY_FAILED_RETRY_MS, MAX_SLEEP_MS } from "../src/lib/worker.js";
-import { QUEUE_KEY, Condition, enqueue, emptyQueue, historyJob, conditionOf } from "../src/lib/queue.js";
+import { QUEUE_KEY, Condition, enqueue, emptyQueue, historyJob, conditionOf, limitedUntil } from "../src/lib/queue.js";
 import { MatchStatus, NONE_RETRY_SPACING_MS, ERROR_RETRY_LIMIT, ERROR_RETRY_SPACING_MS, ANONYMOUS_RETRY_SPACING_MS, rowCells, CellState } from "../src/lib/store.js";
 import { fakeFetch, memoryStore, fixture } from "./helpers.js";
 
@@ -209,6 +209,39 @@ test("429 waits for retry-after, then the same match succeeds", async () => {
   await s.start();
   assert.deepEqual(s.faceit.scoreboardCalls(), ["m", "m"]);
   assert.equal(s.local().matches.m.status, MatchStatus.OK);
+  assert.equal(conditionOf(s.local().queue), null);
+});
+
+test("an hour-long 429 is waited out in full, across a worker restart and new tabs", async () => {
+  const s = setup({ players: ["pa"] });
+  s.faceit.histories.pa = ["m1", "m0"];
+  // Cloudflare's own 429, as seen live: no ratelimit-* headers.
+  s.faceit.overrides.m1 = [{ status: 429, headers: { "content-type": "application/json", "retry-after": "3436" }, body: '{"errors":[{"code":"429","message":"Ratelimit"}]}' }];
+  await s.start();
+  const end = s.clock.t + 3436_000;
+  assert.deepEqual(s.faceit.scoreboardCalls(), ["m1"], "the other match waits too");
+  assert.equal(s.wakes.at(-1), end);
+  assert.equal(limitedUntil(s.local().queue, s.clock.t), end);
+
+  // A new instance has only what is in storage, as after a browser restart.
+  const wakes = [];
+  const restarted = createWorker({
+    store: s.store, fetchImpl: s.faceit.impl, now: () => s.clock.t, random: () => 0.5,
+    sleep: async (ms) => { s.clock.t += ms; }, wakeAt: async (when) => { wakes.push(when); },
+  });
+  await restarted.pump();
+  assert.equal(wakes.at(-1), end, "the alarm is armed again");
+  while (s.clock.t + HISTORY_STALE_MS < end - MAX_SLEEP_MS) {
+    s.clock.t += HISTORY_STALE_MS;
+    await restarted.refresh(); // a new tab
+    await restarted.pump();
+  }
+  assert.ok(s.faceit.historyCalls() > 1, "histories still refresh");
+  assert.deepEqual(s.faceit.scoreboardCalls(), ["m1"]);
+
+  s.clock.t = end;
+  await restarted.pump(); // the alarm fired
+  assert.deepEqual(s.faceit.scoreboardCalls(), ["m1", "m1", "m0"]);
   assert.equal(conditionOf(s.local().queue), null);
 });
 

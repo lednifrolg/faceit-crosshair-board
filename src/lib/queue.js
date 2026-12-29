@@ -47,10 +47,15 @@ export const Condition = Object.freeze({
   OFFLINE: "offline",
 });
 
-export const MIN_SPACING_MS = 1000;
-export const DEFAULT_SPACING_MS = { [Bucket.HISTORY]: 1000, [Bucket.SCOREBOARD]: 6000 };
+/** The shortest gap between requests, and the gap when FACEIT sends no rate-limit headers.
+ * The scoreboard's headers sometimes allow 30 a minute, but Cloudflare has a limit of its
+ * own that they don't show: about 20 in a minute have ended in an hour-long 429. */
+export const MIN_SPACING_MS = { [Bucket.HISTORY]: 1000, [Bucket.SCOREBOARD]: 6000 };
 export const BACKOFF_BASE_MS = 10_000;
 export const BACKOFF_CAP_MS = 15 * 60 * 1000;
+/** A `retry-after` is waited out in full (close to an hour has been seen); past a day it is
+ * taken for garbage, which must not switch the board off for good. */
+export const RETRY_AFTER_CAP_MS = 24 * 60 * 60 * 1000;
 export const CHALLENGES_UNTIL_BLOCKED = 3;
 /** A job failing this often for reasons of its own (5xx, odd body) is dropped, and the
  * worker records that (store.js errorRecord / saveHistoryFailure) so it is not re-queued
@@ -76,6 +81,13 @@ export function conditionOf(queue) {
   if (queue.offline) return Condition.OFFLINE;
   if (Object.values(queue.limited ?? {}).some((n) => n > 0)) return Condition.RATE_LIMITED;
   return null;
+}
+
+/** When the wait after a 429 ends (the longest one, if both buckets wait), or null. */
+export function limitedUntil(queue, now) {
+  const ends = Object.values(Bucket).filter((b) => queue.limited?.[b] > 0).map((b) => queue.nextAt[b] ?? 0);
+  const until = Math.max(0, ...ends);
+  return until > now ? until : null;
 }
 
 export const bucketOf = (job) => (job.type === JobType.MATCH ? Bucket.SCOREBOARD : Bucket.HISTORY);
@@ -128,16 +140,18 @@ export function nextStep(queue, now) {
 /** How long to leave a bucket alone after a response with these rate-limit headers. */
 export function spacingAfter(rateLimit, bucket) {
   const { limit, remaining, windowMs, resetMs } = rateLimit ?? {};
-  if (remaining === 0) return Math.max(MIN_SPACING_MS, resetMs ?? windowMs ?? DEFAULT_SPACING_MS[bucket]);
-  if (limit > 0 && windowMs > 0) return Math.max(MIN_SPACING_MS, Math.ceil(windowMs / limit));
-  return DEFAULT_SPACING_MS[bucket];
+  const min = MIN_SPACING_MS[bucket];
+  if (remaining === 0) return Math.max(min, resetMs ?? windowMs ?? 0);
+  if (limit > 0 && windowMs > 0) return Math.max(min, Math.ceil(windowMs / limit));
+  return min;
 }
 
-/** Exponential backoff with "equal jitter", never shorter than the server asked for. */
+/** Exponential backoff with "equal jitter", never shorter than the server asked for: the
+ * cap is for our own guess only. */
 export function backoffMs(failures, retryAfterMs = null, random = Math.random) {
   const exp = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1));
   const jittered = exp / 2 + (random() * exp) / 2;
-  return Math.min(BACKOFF_CAP_MS, Math.max(retryAfterMs ?? 0, jittered));
+  return Math.max(Math.min(RETRY_AFTER_CAP_MS, retryAfterMs ?? 0), jittered);
 }
 
 const without = (queue, job) => queue.jobs.filter((j) => j.key !== job.key);

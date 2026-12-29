@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  Bucket, Condition, BACKOFF_CAP_MS, CHALLENGES_UNTIL_BLOCKED, JOB_MAX_FAILURES,
-  emptyQueue, enqueue, nextStep, spacingAfter, backoffMs, jobDone, jobFailed, historyJob, matchJob, conditionOf,
+  Bucket, Condition, BACKOFF_CAP_MS, RETRY_AFTER_CAP_MS, CHALLENGES_UNTIL_BLOCKED, JOB_MAX_FAILURES,
+  emptyQueue, enqueue, nextStep, spacingAfter, backoffMs, jobDone, jobFailed, historyJob, matchJob, conditionOf, limitedUntil,
 } from "../src/lib/queue.js";
 import { ApiError, ErrorKind } from "../src/lib/api.js";
 
@@ -37,7 +37,8 @@ test("nextStep: idle, paced buckets and global backoff", () => {
 
 test("spacingAfter follows the headers", () => {
   assert.equal(spacingAfter({ limit: 5, remaining: 4, windowMs: 30000 }, Bucket.SCOREBOARD), 6000);
-  assert.equal(spacingAfter({ limit: 10, remaining: 8, windowMs: 20000 }, Bucket.SCOREBOARD), 2000);
+  assert.equal(spacingAfter({ limit: 5, remaining: 4, windowMs: 60000 }, Bucket.SCOREBOARD), 12000);
+  assert.equal(spacingAfter({ limit: 10, remaining: 8, windowMs: 20000 }, Bucket.SCOREBOARD), 6000, "floor, whatever the headers allow");
   assert.equal(spacingAfter({ limit: 350, remaining: 349, windowMs: 1000 }, Bucket.HISTORY), 1000, "floor");
   assert.equal(spacingAfter({ limit: 5, remaining: 0, windowMs: 30000, resetMs: 12000 }, Bucket.SCOREBOARD), 12000);
   assert.equal(spacingAfter(null, Bucket.SCOREBOARD), 6000);
@@ -49,7 +50,8 @@ test("backoffMs: grows, jitters, caps, honours retry-after", () => {
   assert.equal(backoffMs(3, null, () => 1), 40000);
   assert.equal(backoffMs(50, null, () => 1), BACKOFF_CAP_MS);
   assert.equal(backoffMs(1, 60000, () => 0), 60000);
-  assert.equal(backoffMs(1, 10 * BACKOFF_CAP_MS, () => 0), BACKOFF_CAP_MS);
+  assert.equal(backoffMs(1, 3436_000, () => 1), 3436_000, "the cap doesn't shorten what the server asked for");
+  assert.equal(backoffMs(1, 365 * RETRY_AFTER_CAP_MS, () => 0), RETRY_AFTER_CAP_MS);
 });
 
 test("enqueue: force is kept when the same match is queued again", () => {
@@ -91,6 +93,17 @@ test("jobFailed: 429 slows only its bucket and keeps the job", () => {
   assert.equal(q.nextAt[Bucket.SCOREBOARD], NOW + 30000);
   assert.equal(q.backoffUntil, 0);
   assert.deepEqual(keys(q), ["m:m"]);
+});
+
+test("limitedUntil: the end of the longest 429 wait still ahead", () => {
+  let q = enqueue(emptyQueue(), [matchJob("m", 0), historyJob("p")], NOW);
+  assert.equal(limitedUntil(q, NOW), null);
+  assert.equal(limitedUntil({ ...q, nextAt: { [Bucket.SCOREBOARD]: NOW + 6000 } }, NOW), null, "pacing is not a limit");
+  q = failed(q, q.jobs[1], new ApiError(ErrorKind.RATE_LIMITED, { retryAfterMs: 3436_000 })).queue;
+  assert.equal(limitedUntil(q, NOW), NOW + 3436_000);
+  q = failed(q, q.jobs[0], new ApiError(ErrorKind.RATE_LIMITED, { retryAfterMs: 30_000 })).queue;
+  assert.equal(limitedUntil(q, NOW), NOW + 3436_000);
+  assert.equal(limitedUntil(q, NOW + 3436_000), null, "over");
 });
 
 test("a success in another bucket doesn't clear a 429, and backoff keeps growing", () => {
